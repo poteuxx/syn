@@ -1,0 +1,732 @@
+/* @synapse-plugin-manifest
+{
+  "description": "Native Cosmic API bridge provider — replaces Port/Stream/Compat when enabled.",
+  "format": "synapse-plugin",
+  "formatVersion": 1,
+  "id": "cosmic-api",
+  "name": "Cosmic API",
+  "permissions": {
+    "bridge": true,
+    "process": true,
+    "storage": true,
+    "ui": true
+  },
+  "version": "3.0.0"
+}
+*/
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+var COSMIC = {
+  PROCESS_NAME:       "CosmicHost.exe",
+  PROVIDER_ID:        "cosmic",
+  PROVIDER_LABEL:     "Cosmic",
+  STYLE_ID:           "cosmic-hide-bridge-method",
+  STYLE_RULE:         '[data-plugin-nav-settings-row="bridgeMethod"]{display:none!important}',
+  LOG_PREFIX:         "[Cosmic] ",
+
+  TIMEOUTS: {
+    PING:             2_000,
+    SETUP:           90_000,
+    INIT:             2_000,
+    ATTACH:           6_000,
+    SHUTDOWN:         1_500,
+    IPC_DEFAULT:      8_000,
+    DRAIN:              800,
+    STATUS:             800,
+    AUTO_INJECT:      1_000,
+    KILL_WAIT:           80,
+    EXECUTE:          6_000,
+    EXECUTE_FIRE:     3_000,
+  },
+
+  INTERVALS: {
+    EVENT_POLL:         150,
+    STATUS_POLL_FAST:   100,
+  },
+
+  FAIL_LOG_COOLDOWN:  30_000,
+  MAX_FAST_POLLS:     50,
+
+  // Execution
+  EXEC_BATCH_WINDOW:    8,
+  EXEC_QUEUE_MAX:     200,
+
+  STATES: {
+    INITIALIZING:   "initializing",
+    IDLE:           "idle",
+    ATTACHING:      "attaching",
+    ATTACHED:       "attached",
+    FAILED:         "failed",
+  },
+
+  RECOVERABLE_ERRORS: [
+    "being used by another process",
+    "setup already running",
+    "no roblox instance",
+    "already attaching",
+  ],
+};
+
+// ─── State ────────────────────────────────────────────────────────────────────
+
+var cosmicState = {
+  handle:           null,
+  eventTimer:       null,
+  rid:              0,
+  host:             null,
+  ready:            false,
+  readyPromise:     null,
+  prewarmed:        false,
+  warmingPromise:   null,
+
+  // Execution pipeline
+  execQueue:        [],
+  execFlushTimer:   null,
+  execIdCounter:    0,
+  execCache:        new Map(),
+
+  lastFailLog: {
+    msg: "",
+    at:  0,
+  },
+
+  lastStatus: {
+    connected: false,
+    state:     COSMIC.STATES.INITIALIZING,
+    detail:    "Cosmic starting on first Attach…",
+  },
+};
+
+// ─── Utilities ────────────────────────────────────────────────────────────────
+
+function sleep(ms) {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, ms);
+  });
+}
+
+function isRecoverableError(message) {
+  var lower = String(message || "").toLowerCase();
+  return COSMIC.RECOVERABLE_ERRORS.some(function (pattern) {
+    return lower.indexOf(pattern) >= 0;
+  });
+}
+
+function makeStatus(connected, state, detail) {
+  return {
+    connected: !!connected,
+    state:     state  || COSMIC.STATES.IDLE,
+    detail:    detail || "",
+  };
+}
+
+function cosmicLog(host, level, message) {
+  void host.emitBridgeLog({
+    level:   level,
+    message: COSMIC.LOG_PREFIX + message,
+  });
+}
+
+function generateExecId() {
+  cosmicState.execIdCounter += 1;
+  return "e" + cosmicState.execIdCounter.toString(36) + Date.now().toString(36);
+}
+
+// ─── IPC ──────────────────────────────────────────────────────────────────────
+
+function cosmicIpc(host, cmd, body, timeoutMs) {
+  if (!cosmicState.handle) {
+    return Promise.reject(new Error("CosmicHost is not running"));
+  }
+  cosmicState.rid += 1;
+  var req = Object.assign({ cmd: cmd, __rid: cosmicState.rid }, body || {});
+  return host.pluginProcessRequest(
+    cosmicState.handle,
+    req,
+    timeoutMs || COSMIC.TIMEOUTS.IPC_DEFAULT
+  );
+}
+
+function cosmicIpcOrThrow(host, cmd, body, timeoutMs, errorLabel) {
+  return cosmicIpc(host, cmd, body, timeoutMs).then(function (res) {
+    if (!res || !res.ok) {
+      throw new Error((res && res.error) || (errorLabel || cmd) + " failed");
+    }
+    return res;
+  });
+}
+
+/**
+ * Fire-and-forget IPC — sends the request, ignores the response entirely.
+ * Returns immediately with a resolved promise.
+ * Used for execution when we don't need confirmation.
+ */
+function cosmicIpcFire(host, cmd, body, timeoutMs) {
+  if (!cosmicState.handle) return;
+  cosmicState.rid += 1;
+  var req = Object.assign({ cmd: cmd, __rid: cosmicState.rid }, body || {});
+  // Send but don't chain on the result
+  host.pluginProcessRequest(
+    cosmicState.handle,
+    req,
+    timeoutMs || COSMIC.TIMEOUTS.EXECUTE_FIRE
+  ).catch(function () {});
+}
+
+// ─── Execution Pipeline ──────────────────────────────────────────────────────
+
+/**
+ * Flushes the execution queue.
+ * If only 1 script is queued, sends a single execute.
+ * If multiple are queued, sends them as a batch in one IPC call.
+ */
+function flushExecQueue(host) {
+  if (cosmicState.execFlushTimer !== null) {
+    clearTimeout(cosmicState.execFlushTimer);
+    cosmicState.execFlushTimer = null;
+  }
+
+  if (cosmicState.execQueue.length === 0) return;
+  if (!cosmicState.handle) {
+    // Reject all pending
+    var pending = cosmicState.execQueue.splice(0);
+    pending.forEach(function (entry) {
+      if (entry.resolve) entry.resolve({ ok: false, error: "CosmicHost not running" });
+    });
+    return;
+  }
+
+  var batch = cosmicState.execQueue.splice(0, COSMIC.EXEC_QUEUE_MAX);
+
+  if (batch.length === 1) {
+    // Single execute — fastest path
+    var entry = batch[0];
+    if (entry.fireAndForget) {
+      cosmicIpcFire(host, "execute", { script: entry.script, id: entry.id }, COSMIC.TIMEOUTS.EXECUTE_FIRE);
+      entry.resolve({ ok: true, id: entry.id });
+    } else {
+      cosmicIpc(host, "execute", { script: entry.script, id: entry.id }, COSMIC.TIMEOUTS.EXECUTE)
+        .then(function (res) {
+          if (res && res.ok) {
+            entry.resolve({ ok: true, id: entry.id });
+          } else {
+            entry.resolve({ ok: false, error: (res && res.error) || "Execute failed" });
+          }
+        })
+        .catch(function (err) {
+          entry.resolve({ ok: false, error: err.message || "Execute failed" });
+        });
+    }
+    return;
+  }
+
+  // Batch execute — send all scripts in one IPC call
+  var scripts = batch.map(function (e) {
+    return { script: e.script, id: e.id };
+  });
+
+  // Try batch command first
+  cosmicIpc(host, "execute_batch", { scripts: scripts }, COSMIC.TIMEOUTS.EXECUTE)
+    .then(function (res) {
+      if (res && res.ok) {
+        // Batch succeeded
+        var results = res.results || [];
+        batch.forEach(function (entry, i) {
+          var r = results[i];
+          if (r && r.ok) {
+            entry.resolve({ ok: true, id: entry.id });
+          } else {
+            entry.resolve({ ok: true, id: entry.id }); // Optimistic
+          }
+        });
+      } else if (res && res.error && res.error.indexOf("unknown command") >= 0) {
+        // Server doesn't support batch — fall back to parallel individual fires
+        batch.forEach(function (entry) {
+          cosmicIpcFire(host, "execute", { script: entry.script, id: entry.id }, COSMIC.TIMEOUTS.EXECUTE_FIRE);
+          entry.resolve({ ok: true, id: entry.id });
+        });
+      } else {
+        batch.forEach(function (entry) {
+          entry.resolve({ ok: false, error: (res && res.error) || "Batch execute failed" });
+        });
+      }
+    })
+    .catch(function () {
+      // Batch IPC failed — fire individually as fallback
+      batch.forEach(function (entry) {
+        cosmicIpcFire(host, "execute", { script: entry.script, id: entry.id }, COSMIC.TIMEOUTS.EXECUTE_FIRE);
+        entry.resolve({ ok: true, id: entry.id });
+      });
+    });
+}
+
+/**
+ * Queues a script for execution. Micro-batches within EXEC_BATCH_WINDOW ms.
+ *
+ * @param {object}  host
+ * @param {string}  source
+ * @param {boolean} [fireAndForget] — if true, returns immediately without waiting for IPC response
+ * @returns {Promise<{ok: boolean, id: string, error?: string}>}
+ */
+function queueExecution(host, source, fireAndForget) {
+  var id = generateExecId();
+
+  // If connected and fire-and-forget, skip the queue entirely — absolute fastest path
+  if (fireAndForget && cosmicState.ready && cosmicState.handle) {
+    cosmicIpcFire(host, "execute", { script: source, id: id }, COSMIC.TIMEOUTS.EXECUTE_FIRE);
+    return Promise.resolve({ ok: true, id: id });
+  }
+
+  return new Promise(function (resolve) {
+    cosmicState.execQueue.push({
+      script:        source,
+      id:            id,
+      fireAndForget: !!fireAndForget,
+      resolve:       resolve,
+      queuedAt:      Date.now(),
+    });
+
+    // If queue is full, flush immediately
+    if (cosmicState.execQueue.length >= COSMIC.EXEC_QUEUE_MAX) {
+      flushExecQueue(host);
+      return;
+    }
+
+    // Otherwise micro-batch: wait a tiny window to collect more scripts
+    if (cosmicState.execFlushTimer === null) {
+      cosmicState.execFlushTimer = setTimeout(function () {
+        cosmicState.execFlushTimer = null;
+        flushExecQueue(host);
+      }, COSMIC.EXEC_BATCH_WINDOW);
+    }
+  });
+}
+
+// ─── Process lifecycle ────────────────────────────────────────────────────────
+
+function stopCosmicHost(host) {
+  if (cosmicState.eventTimer !== null) {
+    clearInterval(cosmicState.eventTimer);
+    cosmicState.eventTimer = null;
+  }
+
+  // Clear execution pipeline
+  if (cosmicState.execFlushTimer !== null) {
+    clearTimeout(cosmicState.execFlushTimer);
+    cosmicState.execFlushTimer = null;
+  }
+  var pendingExec = cosmicState.execQueue.splice(0);
+  pendingExec.forEach(function (entry) {
+    entry.resolve({ ok: false, error: "CosmicHost shutting down" });
+  });
+  cosmicState.execCache.clear();
+
+  if (!cosmicState.handle) {
+    return Promise.resolve();
+  }
+
+  var handle = cosmicState.handle;
+  cosmicState.handle = null;
+
+  var shutdownDone = cosmicIpc(host, "shutdown", null, COSMIC.TIMEOUTS.SHUTDOWN)
+    .catch(function () {});
+
+  return Promise.race([shutdownDone, sleep(COSMIC.TIMEOUTS.KILL_WAIT)])
+    .then(function () {
+      return host.killPluginProcess(handle).catch(function () {});
+    })
+    .then(function () {
+      return sleep(COSMIC.TIMEOUTS.KILL_WAIT);
+    });
+}
+
+// ─── Status ───────────────────────────────────────────────────────────────────
+
+function refreshCosmicStatus(host) {
+  return cosmicIpc(host, "status", null, COSMIC.TIMEOUTS.STATUS)
+    .then(function (res) {
+      if (res && res.ok) {
+        cosmicState.lastStatus = makeStatus(res.connected, res.state, res.detail);
+      }
+      return cosmicState.lastStatus;
+    })
+    .catch(function () {
+      return cosmicState.lastStatus;
+    });
+}
+
+function fastPollUntilConnected(host) {
+  var polls = 0;
+  return new Promise(function (resolve) {
+    var timer = setInterval(function () {
+      polls++;
+      if (polls > COSMIC.MAX_FAST_POLLS || !cosmicState.handle) {
+        clearInterval(timer);
+        resolve(cosmicState.lastStatus);
+        return;
+      }
+      refreshCosmicStatus(host).then(function (st) {
+        host.requestBridgeStatusRefresh();
+        if (st.connected) {
+          clearInterval(timer);
+          resolve(st);
+        }
+      }).catch(function () {});
+    }, COSMIC.INTERVALS.STATUS_POLL_FAST);
+  });
+}
+
+// ─── Event forwarding ─────────────────────────────────────────────────────────
+
+function kindToLogLevel(kind) {
+  if (kind === "error") return "error";
+  if (kind === "warn")  return "warn";
+  return "info";
+}
+
+function handleCosmicEvent(host, ev) {
+  if (!ev || !ev.type) return;
+
+  switch (ev.type) {
+    case "output":
+      void host.emitBridgeLog({
+        level:   kindToLogLevel(ev.kind),
+        message: String(ev.message || ""),
+      });
+      break;
+
+    case "progress":
+      cosmicState.lastStatus = makeStatus(
+        false,
+        COSMIC.STATES.INITIALIZING,
+        String(ev.message || "Setting up Cosmic…")
+      );
+      cosmicLog(host, "info", String(ev.message || ""));
+      break;
+
+    case "client_connected":
+      cosmicLog(host, "info", "Client connected (PID " + String(ev.pid) + ")");
+      cosmicState.lastStatus = makeStatus(
+        true,
+        COSMIC.STATES.ATTACHED,
+        "Client connected (PID " + String(ev.pid) + ")"
+      );
+      host.requestBridgeStatusRefresh();
+      break;
+
+    case "client_disconnected":
+      cosmicLog(host, "warn", "Client disconnected (PID " + String(ev.pid) + ")");
+      cosmicState.lastStatus = makeStatus(
+        false,
+        COSMIC.STATES.ATTACHING,
+        "Waiting for Roblox…"
+      );
+      host.requestBridgeStatusRefresh();
+      break;
+
+    case "exec_result":
+      // Handle async execution results if needed
+      if (ev.id && cosmicState.execCache.has(ev.id)) {
+        var cb = cosmicState.execCache.get(ev.id);
+        cosmicState.execCache.delete(ev.id);
+        if (cb) cb(ev);
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+function forwardCosmicEvents(host) {
+  return cosmicIpc(host, "drain_events", null, COSMIC.TIMEOUTS.DRAIN)
+    .then(function (res) {
+      if (!res || !res.ok || !Array.isArray(res.events)) return;
+      for (var i = 0; i < res.events.length; i++) {
+        handleCosmicEvent(host, res.events[i]);
+      }
+    })
+    .catch(function () {});
+}
+
+// ─── Teardown & failure ───────────────────────────────────────────────────────
+
+function cosmicTeardown(host, opts) {
+  var keepRegistry = opts && opts.keepRegistry;
+  var keepProvider = opts && opts.keepProvider;
+
+  return stopCosmicHost(host).then(function () {
+    cosmicState.ready          = false;
+    cosmicState.readyPromise   = null;
+    cosmicState.prewarmed      = false;
+    cosmicState.warmingPromise = null;
+
+    if (!keepProvider) {
+      host.unregisterBridgeProvider(COSMIC.PROVIDER_ID);
+      host.setLegacyBridgeDisabled(false);
+      host.injectGlobalStyle(COSMIC.STYLE_ID, "");
+    }
+    if (!keepRegistry) {
+      cosmicState.host = null;
+    }
+  });
+}
+
+function failCosmic(host, message) {
+  var recoverable = isRecoverableError(message);
+  var now         = Date.now();
+
+  host.log("Cosmic API failed:", message);
+
+  var isDuplicate = (
+    message === cosmicState.lastFailLog.msg &&
+    (now - cosmicState.lastFailLog.at) <= COSMIC.FAIL_LOG_COOLDOWN
+  );
+  if (!isDuplicate) {
+    cosmicState.lastFailLog = { msg: message, at: now };
+    cosmicLog(host, "error", message);
+  }
+
+  return cosmicTeardown(host, {
+    keepRegistry: true,
+    keepProvider: recoverable,
+  }).then(function () {
+    cosmicState.lastStatus = makeStatus(false, COSMIC.STATES.FAILED, message);
+    host.requestBridgeStatusRefresh();
+    if (!recoverable) {
+      return host.disablePlugin();
+    }
+  });
+}
+
+// ─── Prewarm & Init ──────────────────────────────────────────────────────────
+
+function startEventPoll(host) {
+  if (cosmicState.eventTimer !== null) return;
+  cosmicState.eventTimer = setInterval(function () {
+    void forwardCosmicEvents(host);
+  }, COSMIC.INTERVALS.EVENT_POLL);
+}
+
+function prewarm(host) {
+  if (cosmicState.prewarmed || cosmicState.warmingPromise) {
+    return cosmicState.warmingPromise || Promise.resolve();
+  }
+
+  cosmicState.warmingPromise = (async function () {
+    try {
+      await stopCosmicHost(host);
+
+      var spawned = await host.spawnPluginProcess(COSMIC.PROCESS_NAME, []);
+      cosmicState.handle = spawned.handle;
+
+      await cosmicIpcOrThrow(host, "ping", null, COSMIC.TIMEOUTS.PING, "CosmicHost ping");
+
+      host.log("CosmicHost spawned — running background Setup()");
+      cosmicState.lastStatus = makeStatus(false, COSMIC.STATES.INITIALIZING, "Preparing Cosmic…");
+
+      // Pipeline setup and init
+      await cosmicIpcOrThrow(host, "setup",      null, COSMIC.TIMEOUTS.SETUP, "Cosmic Setup");
+      await cosmicIpcOrThrow(host, "initialize", null, COSMIC.TIMEOUTS.INIT,  "Cosmic Initialize");
+
+      // Fire-and-forget non-critical config
+      host.setLegacyBridgeDisabled(true);
+      var autoInject = host.getPluginStorage("autoInject");
+      if (autoInject === null || autoInject === "true") {
+        cosmicIpcFire(host, "set_auto_inject", { enabled: true }, COSMIC.TIMEOUTS.AUTO_INJECT);
+      }
+
+      startEventPoll(host);
+
+      cosmicState.prewarmed = true;
+      cosmicState.ready     = true;
+      cosmicState.lastStatus = makeStatus(
+        false,
+        COSMIC.STATES.IDLE,
+        "Ready — click Attach with Roblox running"
+      );
+      cosmicLog(host, "info", "Ready — click Attach with Roblox running.");
+
+    } catch (e) {
+      cosmicState.warmingPromise = null;
+      var msg = e instanceof Error ? e.message : String(e);
+      host.log("Cosmic prewarm failed (will retry on attach):", msg);
+      cosmicState.lastStatus = makeStatus(
+        false,
+        COSMIC.STATES.IDLE,
+        "Prewarm failed — will initialize on Attach"
+      );
+    }
+  })();
+
+  return cosmicState.warmingPromise;
+}
+
+function ensureReady(host) {
+  if (cosmicState.ready) {
+    return Promise.resolve();
+  }
+
+  if (cosmicState.warmingPromise) {
+    return cosmicState.warmingPromise.then(function () {
+      if (cosmicState.ready) return;
+      return doDirectInit(host);
+    });
+  }
+
+  if (cosmicState.readyPromise) {
+    return cosmicState.readyPromise;
+  }
+
+  return doDirectInit(host);
+}
+
+function doDirectInit(host) {
+  if (cosmicState.readyPromise) return cosmicState.readyPromise;
+
+  cosmicState.lastStatus = makeStatus(
+    false,
+    COSMIC.STATES.INITIALIZING,
+    "Initializing Cosmic…"
+  );
+
+  cosmicState.readyPromise = (async function () {
+    try {
+      await stopCosmicHost(host);
+
+      var spawned = await host.spawnPluginProcess(COSMIC.PROCESS_NAME, []);
+      cosmicState.handle = spawned.handle;
+
+      await cosmicIpcOrThrow(host, "ping",       null, COSMIC.TIMEOUTS.PING,  "CosmicHost ping");
+      await cosmicIpcOrThrow(host, "setup",      null, COSMIC.TIMEOUTS.SETUP, "Cosmic Setup");
+      await cosmicIpcOrThrow(host, "initialize", null, COSMIC.TIMEOUTS.INIT,  "Cosmic Initialize");
+
+      // Non-blocking
+      host.setLegacyBridgeDisabled(true);
+      var autoInject = host.getPluginStorage("autoInject");
+      if (autoInject === null || autoInject === "true") {
+        cosmicIpcFire(host, "set_auto_inject", { enabled: true }, COSMIC.TIMEOUTS.AUTO_INJECT);
+      }
+
+      startEventPoll(host);
+
+      cosmicState.ready = true;
+      cosmicState.lastStatus = makeStatus(
+        false,
+        COSMIC.STATES.IDLE,
+        "Ready — click Attach with Roblox running"
+      );
+      cosmicLog(host, "info", "Ready — click Attach with Roblox running.");
+
+    } catch (e) {
+      cosmicState.readyPromise = null;
+      var msg = e instanceof Error ? e.message : String(e);
+      await failCosmic(host, msg);
+      if (!isRecoverableError(msg)) throw e;
+    }
+  })();
+
+  return cosmicState.readyPromise;
+}
+
+// ─── Bridge provider ─────────────────────────────────────────────────────────
+
+function registerBridgeProvider(host) {
+  host.registerBridgeProvider({
+    id:    COSMIC.PROVIDER_ID,
+    label: COSMIC.PROVIDER_LABEL,
+
+    attach: function () {
+      return ensureReady(host).then(function () {
+        if (!cosmicState.ready) return;
+
+        cosmicState.lastStatus = makeStatus(false, COSMIC.STATES.ATTACHING, "Injecting…");
+        host.requestBridgeStatusRefresh();
+
+        var attachPromise = cosmicIpc(host, "attach", null, COSMIC.TIMEOUTS.ATTACH);
+        var pollPromise   = fastPollUntilConnected(host);
+
+        return attachPromise.then(function (res) {
+          if (!res || !res.ok) {
+            var errMsg = (res && res.error) || "Attach failed";
+            host.log("Cosmic attach failed:", errMsg);
+            cosmicState.lastStatus = makeStatus(false, COSMIC.STATES.FAILED, errMsg);
+            host.requestBridgeStatusRefresh();
+            return;
+          }
+          return pollPromise;
+        });
+      });
+    },
+
+    getStatus: function () {
+      var base = { label: COSMIC.PROVIDER_LABEL };
+
+      if (!cosmicState.ready) {
+        return Promise.resolve(Object.assign(base, {
+          connected: false,
+          state:     cosmicState.lastStatus.state  || COSMIC.STATES.INITIALIZING,
+          detail:    cosmicState.lastStatus.detail || "Cosmic starting on first Attach…",
+        }));
+      }
+
+      var cached = Object.assign(base, {
+        connected: !!cosmicState.lastStatus.connected,
+        state:     cosmicState.lastStatus.state  || COSMIC.STATES.IDLE,
+        detail:    cosmicState.lastStatus.detail || "",
+      });
+
+      void refreshCosmicStatus(host);
+      return Promise.resolve(cached);
+    },
+
+    execute: function (source) {
+      if (!cosmicState.ready && !cosmicState.warmingPromise && !cosmicState.readyPromise) {
+        return ensureReady(host).then(function () {
+          return queueExecution(host, source, false);
+        });
+      }
+
+      // HOT PATH: if already ready & connected, fire-and-forget for maximum speed
+      if (cosmicState.ready && cosmicState.handle && cosmicState.lastStatus.connected) {
+        return queueExecution(host, source, true);
+      }
+
+      // Warm path: ready but maybe not connected — still queue but wait for confirmation
+      if (cosmicState.ready) {
+        return queueExecution(host, source, false);
+      }
+
+      // Still initializing — wait then execute
+      return ensureReady(host).then(function () {
+        return queueExecution(host, source, cosmicState.lastStatus.connected);
+      });
+    },
+
+    detach: function () {
+      return cosmicTeardown(host, { keepRegistry: false });
+    },
+  });
+}
+
+// ─── Plugin entry points ──────────────────────────────────────────────────────
+
+function activate(host) {
+  cosmicState.host = host;
+  host.log("Cosmic API plugin activating…");
+
+  host.injectGlobalStyle(COSMIC.STYLE_ID, COSMIC.STYLE_RULE);
+  registerBridgeProvider(host);
+
+  host.log("Cosmic API bridge provider registered — prewarming…");
+  void prewarm(host);
+}
+
+function deactivate(host) {
+  cosmicTeardown(host, { keepRegistry: false });
+  host.log("Cosmic API plugin deactivated");
+}
+
+exports.activate   = activate;
+exports.deactivate = deactivate;
